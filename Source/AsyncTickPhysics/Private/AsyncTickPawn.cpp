@@ -1,40 +1,57 @@
 #include "AsyncTickPawn.h"
-
-#include "AsyncTickManager.h"
-
-AAsyncTickPawn::AAsyncTickPawn()
-{
-	PrimaryActorTick.bCanEverTick = false;
-	PrimaryActorTick.bStartWithTickEnabled = false;
-}
-
-void AAsyncTickPawn::NativeAsyncTick(float DeltaTime)
-{
-	AsyncTick(DeltaTime);
-}
+#include "AsyncTickContext.h"
+#include "AsyncTickWorldSubsystem.h"
 
 void AAsyncTickPawn::BeginPlay()
 {
 	Super::BeginPlay();
+	const UClass* Class = GetClass();
+	bHasAsyncTickEvent = Class->IsFunctionImplementedInScript(GET_FUNCTION_NAME_CHECKED(AAsyncTickPawn, AsyncTick));
+	bHasEngineAsyncTickEvent = Class->IsFunctionImplementedInScript(GET_FUNCTION_NAME_CHECKED(AActor, ReceiveAsyncPhysicsTick));
+	bWantsAsyncTick = bHasAsyncTickEvent || (bHasEngineAsyncTickEvent && !bAsyncPhysicsTickEnabled) ||
+		AsyncTickPhysics::HasNativeSubclass(Class, StaticClass());
+	RefreshRegistration();
+}
 
-	UWorld* World = GetWorld();
-	FAsyncTickManager* AsyncTickManager = World ? FAsyncTickManager::GetPhysicsManagerFromScene(World->GetPhysicsScene()) : nullptr;
-
-	if(ensureMsgf(AsyncTickManager != nullptr, TEXT("AsyncTickPhysics could not find a manager for world '%s'."), World ? *World->GetName() : TEXT("None")))
+void AAsyncTickPawn::DispatchAsyncTick(float DeltaTime, float SimTime)
+{
+	NativeAsyncTick(DeltaTime);
+	if (bHasEngineAsyncTickEvent && bAsyncTickEnabled && !bAsyncPhysicsTickEnabled &&
+		HasActorBegunPlay() && !IsActorBeingDestroyed())
 	{
-		AsyncTickManager->AddPawn(this);
+		ReceiveAsyncPhysicsTick(DeltaTime, SimTime);
+	}
+}
+
+void AAsyncTickPawn::SetAsyncTickEnabled(bool bEnabled)
+{
+	bAsyncTickEnabled = bEnabled;
+	RefreshRegistration();
+}
+
+void AAsyncTickPawn::RefreshRegistration()
+{
+	if (bWantsAsyncTick && bAsyncTickEnabled && !IsActorBeingDestroyed())
+	{
+		UAsyncTickWorldSubsystem::Register(this);
+	}
+	else
+	{
+		UAsyncTickWorldSubsystem::Unregister(this);
 	}
 }
 
 void AAsyncTickPawn::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	bWantsAsyncTick = false;
+	UAsyncTickWorldSubsystem::Unregister(this);
 	Super::EndPlay(EndPlayReason);
-	
-	UWorld* World = GetWorld();
-	FAsyncTickManager* AsyncTickManager = World ? FAsyncTickManager::GetPhysicsManagerFromScene(World->GetPhysicsScene()) : nullptr;
+}
 
-	if(AsyncTickManager != nullptr)
+void AAsyncTickPawn::NativeAsyncTick(float DeltaTime)
+{
+	if (bHasAsyncTickEvent)
 	{
-		AsyncTickManager->RemovePawn(this);
+		AsyncTick(DeltaTime);
 	}
 }

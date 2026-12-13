@@ -1,14 +1,15 @@
 {
 	"FileVersion": 3,
 	"Version": 2,
-	"VersionName": "1.2.0",
+	"VersionName": "2.0",
 	"FriendlyName": "AsyncTickPhysics",
-	"Description": "Utilities for building async Chaos physics workflows across Unreal Engine 5.x.",
+	"Description": "Physics-step events and Chaos rigid body helpers for Blueprints and C++.",
 	"Category": "Physics",
-	"CreatedBy": "Sakurairinaqwq",
-	"CreatedByURL": "https://resonera.cn/",
-	"DocsURL": "https://github.com/Sakurairinaqwq/AsyncTickPhysics",
-	"SupportURL": "https://resonera.cn/",
+	"CreatedBy": "claigoclaigo",
+	"CreatedByURL": "https://ballgame.dev",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
 	"CanContainContent": true,
 	"IsBetaVersion": false,
 	"IsExperimentalVersion": false,
@@ -18,6 +19,11 @@
 			"Name": "AsyncTickPhysics",
 			"Type": "Runtime",
 			"LoadingPhase": "Default"
+		},
+		{
+			"Name": "AsyncTickPhysicsTests",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit"
 		}
 	]
 }

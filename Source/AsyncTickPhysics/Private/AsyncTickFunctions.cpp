@@ -1,255 +1,349 @@
 #include "AsyncTickFunctions.h"
 
+#include "AsyncTickContext.h"
+#include "AsyncTickWorldSubsystem.h"
 #include "Chaos/Particle/ParticleUtilities.h"
 #include "Components/PrimitiveComponent.h"
-#include "Components/SkeletalMeshComponent.h"
+#include "Engine/World.h"
 #include "PhysicsEngine/BodyInstance.h"
+#include "PhysicsProxy/SingleParticlePhysicsProxy.h"
+
+namespace AsyncTickPhysics
+{
+	// Resolve once per operation. Never keep a proxy across component re-registration,
+	// welding, or a new solver step. A missing internal body must not fall back to a
+	// game-thread write during the step (that would apply it at a different time).
+	struct FBodyAccess
+	{
+		Chaos::FRigidBodyHandle_Internal* Internal = nullptr;
+		FBodyInstance* External = nullptr;
+
+		explicit FBodyAccess(UPrimitiveComponent* Component, FName Bone = NAME_None)
+		{
+			if (!IsInGameThread() || !IsValid(Component) || !Component->IsPhysicsStateCreated() ||
+				Component->IsBeingDestroyed() || Component->IsAsyncCreatePhysicsStateRunning() || Component->IsAsyncDestroyPhysicsStateRunning())
+			{
+				return;
+			}
+			FBodyInstance* Body = Component->GetBodyInstance(Bone);
+			if (!Body)
+			{
+				return;
+			}
+			if (ActiveSolver)
+			{
+				const FPhysicsActorHandle Proxy = Body->GetPhysicsActor();
+				if (Proxy && !Proxy->GetMarkedDeleted() && Proxy->GetSolverBase() == ActiveSolver)
+				{
+					Internal = Proxy->GetPhysicsThreadAPI();
+				}
+			}
+			else if (Body->IsValidBodyInstance())
+			{
+				External = Body;
+			}
+		}
+	};
+
+	// Chaos checks the particle type on write. Request a state transition only for
+	// sleeping bodies. Waking an already dynamic body adds unnecessary solver work.
+	static bool NeedsWake(const Chaos::FRigidBodyHandle_Internal& Body)
+	{
+		return Body.ObjectState() == Chaos::EObjectStateType::Sleeping;
+	}
+
+	static void AccumulateLinearImpulse(Chaos::FRigidBodyHandle_Internal& Body, const FVector& Impulse, bool bVelChange)
+	{
+		const FVector DeltaV = bVelChange ? Impulse : Impulse * Body.InvM();
+		Body.SetLinearImpulse(Body.LinearImpulseVelocity() + DeltaV, /*bIsVelocity=*/true, NeedsWake(Body));
+	}
+
+	static void AccumulateAngularImpulse(Chaos::FRigidBodyHandle_Internal& Body, const FVector& Impulse, bool bVelChange)
+	{
+		// Chaos stores the pending delta in velocity space. Avoid converting the old
+		// delta to momentum and back through two world-space inertia matrices.
+		const FVector DeltaW = bVelChange ? Impulse : Chaos::FParticleUtilitiesXR::GetWorldInvInertia(&Body) * Impulse;
+		Body.SetAngularImpulse(Body.AngularImpulseVelocity() + DeltaW, /*bIsVelocity=*/true, NeedsWake(Body));
+	}
+}
+
+using AsyncTickPhysics::FBodyAccess;
+
+bool UAsyncTickFunctions::ATP_SetContinuousForce(UPrimitiveComponent* Component, FVector Force, bool bAccelChange, FName BoneName)
+{
+	if (!IsInGameThread() || AsyncTickPhysics::ActiveSolver || Force.ContainsNaN() || !IsValid(Component))
+	{
+		return false;
+	}
+	const FBodyAccess Body(Component, BoneName);
+	if (!Body.External || !Body.External->IsInstanceSimulatingPhysics())
+	{
+		return false;
+	}
+	auto* System = UWorld::GetSubsystem<UAsyncTickWorldSubsystem>(Component->GetWorld());
+	return System && System->SetContinuousForce(*Body.External, Force, bAccelChange);
+}
 
 void UAsyncTickFunctions::ATP_AddForce(UPrimitiveComponent* Component, FVector Force, bool bAccelChange, FName BoneName)
 {
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	if (Force.IsZero() || Force.ContainsNaN())
 	{
-		if(bAccelChange)
-		{
-			const float RigidMass = RigidHandle->M();
-			const Chaos::FVec3 Acceleration = Force * RigidMass;
-			RigidHandle->AddForce(Acceleration, false);
-		}
-		else
-		{
-			RigidHandle->AddForce(Force, false);
-		}
+		return;
+	}
+	const FBodyAccess Body(Component, BoneName);
+	if (auto* Handle = Body.Internal)
+	{
+		Handle->AddForce(bAccelChange ? Force * Handle->M() : Force, AsyncTickPhysics::NeedsWake(*Handle));
+	}
+	else if (Body.External)
+	{
+		Body.External->AddForce(Force, /*bAllowSubstepping=*/true, bAccelChange);
 	}
 }
 
 void UAsyncTickFunctions::ATP_AddForceAtPosition(UPrimitiveComponent* Component, FVector Position, FVector Force, FName BoneName)
 {
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	if (Force.IsZero() || Force.ContainsNaN() || Position.ContainsNaN())
 	{
-		const Chaos::FVec3 WorldCOM = Chaos::FParticleUtilitiesGT::GetCoMWorldPosition(RigidHandle);
-		const Chaos::FVec3 WorldTorque = Chaos::FVec3::CrossProduct(Position - WorldCOM, Force);
-		RigidHandle->AddForce(Force, false);
-		RigidHandle->AddTorque(WorldTorque, false);
+		return;
+	}
+	const FBodyAccess Body(Component, BoneName);
+	if (auto* Handle = Body.Internal)
+	{
+		const FVector Offset = Position - Chaos::FParticleUtilitiesXR::GetCoMWorldPosition(Handle);
+		Handle->AddForce(Force, AsyncTickPhysics::NeedsWake(*Handle));
+		Handle->AddTorque(FVector::CrossProduct(Offset, Force), /*bInvalidate=*/false);
+	}
+	else if (Body.External)
+	{
+		Body.External->AddForceAtPosition(Force, Position);
 	}
 }
 
 void UAsyncTickFunctions::ATP_AddTorque(UPrimitiveComponent* Component, FVector Torque, bool bAccelChange, FName BoneName)
 {
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	if (Torque.IsZero() || Torque.ContainsNaN())
 	{
-		if(bAccelChange)
-		{
-			RigidHandle->AddTorque(Chaos::FParticleUtilitiesXR::GetWorldInertia(RigidHandle) * Torque, false);
-		}
-		else
-		{
-			RigidHandle->AddTorque(Torque, false);
-		}
+		return;
+	}
+	const FBodyAccess Body(Component, BoneName);
+	if (auto* Handle = Body.Internal)
+	{
+		const FVector Moment = bAccelChange ? Chaos::FParticleUtilitiesXR::GetWorldInertia(Handle) * Torque : Torque;
+		Handle->AddTorque(Moment, AsyncTickPhysics::NeedsWake(*Handle));
+	}
+	else if (Body.External)
+	{
+		Body.External->AddTorqueInRadians(Torque, /*bAllowSubstepping=*/true, bAccelChange);
 	}
 }
 
 void UAsyncTickFunctions::ATP_AddImpulse(UPrimitiveComponent* Component, FVector Impulse, bool bVelChange, FName BoneName)
 {
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	if (Impulse.IsZero() || Impulse.ContainsNaN())
 	{
-		if(bVelChange)
-		{
-			RigidHandle->SetLinearImpulse(RigidHandle->LinearImpulse() + RigidHandle->M() * Impulse, false);
-		}
-		else
-		{
-			RigidHandle->SetLinearImpulse(RigidHandle->LinearImpulse() + Impulse, false);
-		}
+		return;
+	}
+	const FBodyAccess Body(Component, BoneName);
+	if (auto* Handle = Body.Internal)
+	{
+		AsyncTickPhysics::AccumulateLinearImpulse(*Handle, Impulse, bVelChange);
+	}
+	else if (Body.External)
+	{
+		Body.External->AddImpulse(Impulse, bVelChange);
 	}
 }
 
 void UAsyncTickFunctions::ATP_AddImpulseAtPosition(UPrimitiveComponent* Component, FVector Position, FVector Impulse, FName BoneName)
 {
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	if (Impulse.IsZero() || Impulse.ContainsNaN() || Position.ContainsNaN())
 	{
-		const Chaos::FVec3 WorldCOM = Chaos::FParticleUtilitiesGT::GetCoMWorldPosition(RigidHandle);
-		const Chaos::FVec3 AngularImpulse = Chaos::FVec3::CrossProduct(Position - WorldCOM, Impulse);
-		RigidHandle->SetLinearImpulse(RigidHandle->LinearImpulse() + Impulse, false);
-		RigidHandle->SetAngularImpulse(RigidHandle->AngularImpulse() + AngularImpulse, false);
+		return;
+	}
+	const FBodyAccess Body(Component, BoneName);
+	if (auto* Handle = Body.Internal)
+	{
+		const FVector Offset = Position - Chaos::FParticleUtilitiesXR::GetCoMWorldPosition(Handle);
+		AsyncTickPhysics::AccumulateLinearImpulse(*Handle, Impulse, false);
+		AsyncTickPhysics::AccumulateAngularImpulse(*Handle, FVector::CrossProduct(Offset, Impulse), false);
+	}
+	else if (Body.External)
+	{
+		Body.External->AddImpulseAtPosition(Impulse, Position);
 	}
 }
 
-void UAsyncTickFunctions::ATP_AddAngularImpulseInRadians(UPrimitiveComponent* Component, FVector Torque,
-	bool bVelChange, FName BoneName)
+void UAsyncTickFunctions::ATP_AddAngularImpulseInRadians(UPrimitiveComponent* Component, FVector Torque, bool bVelChange, FName BoneName)
 {
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	if (Torque.IsZero() || Torque.ContainsNaN())
 	{
-		if(bVelChange)
-		{
-			const Chaos::FMatrix33 WorldI = Chaos::FParticleUtilitiesXR::GetWorldInertia(RigidHandle);
-			RigidHandle->SetAngularImpulse(RigidHandle->AngularImpulse() + (WorldI * Torque), false);
-		} else
-		{
-			RigidHandle->SetAngularImpulse(RigidHandle->AngularImpulse() + Torque, false);
-		}
+		return;
+	}
+	const FBodyAccess Body(Component, BoneName);
+	if (auto* Handle = Body.Internal)
+	{
+		AsyncTickPhysics::AccumulateAngularImpulse(*Handle, Torque, bVelChange);
+	}
+	else if (Body.External)
+	{
+		Body.External->AddAngularImpulseInRadians(Torque, bVelChange);
 	}
 }
 
-void UAsyncTickFunctions::ATP_AddAngularImpulseInDegrees(UPrimitiveComponent* Component, FVector Torque,
-	bool bVelChange, FName BoneName)
+void UAsyncTickFunctions::ATP_AddAngularImpulseInDegrees(UPrimitiveComponent* Component, FVector Torque, bool bVelChange, FName BoneName)
 {
 	ATP_AddAngularImpulseInRadians(Component, FMath::DegreesToRadians(Torque), bVelChange, BoneName);
 }
 
 FTransform UAsyncTickFunctions::ATP_GetTransform(UPrimitiveComponent* Component)
 {
-	if(const Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component))
+	const FBodyAccess Body(Component);
+	if (auto* Handle = Body.Internal)
 	{
-		const Chaos::FRigidTransform3 WorldCOM = Chaos::FParticleUtilitiesGT::GetActorWorldTransform(RigidHandle);
-		return WorldCOM;
+		return FTransform(Handle->R(), Handle->X());
 	}
-	return Component ? Component->GetComponentTransform() : FTransform();
+	if (Body.External)
+	{
+		return Body.External->GetUnrealWorldTransform();
+	}
+	return IsInGameThread() && IsValid(Component) ? Component->GetComponentTransform() : FTransform::Identity;
 }
 
 FVector UAsyncTickFunctions::ATP_GetLinearVelocity(UPrimitiveComponent* Component, FName BoneName)
 {
-	if(const Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	const FBodyAccess Body(Component, BoneName);
+	if (Body.Internal)
 	{
-		return RigidHandle->V();
+		return Body.Internal->V();
 	}
-	return FVector::ZeroVector;
+	return Body.External ? Body.External->GetUnrealWorldVelocity() : FVector::ZeroVector;
+}
+
+FVector UAsyncTickFunctions::ATP_GetCoMPosition(UPrimitiveComponent* Component)
+{
+	const FBodyAccess Body(Component);
+	if (Body.Internal)
+	{
+		return Chaos::FParticleUtilitiesXR::GetCoMWorldPosition(Body.Internal);
+	}
+	return Body.External ? Body.External->GetCOMPosition() : FVector::ZeroVector;
 }
 
 FVector UAsyncTickFunctions::ATP_GetAngularVelocity(UPrimitiveComponent* Component, FName BoneName)
 {
-	if(const Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	const FBodyAccess Body(Component, BoneName);
+	if (Body.Internal)
 	{
-		return RigidHandle->W();
+		return Body.Internal->W();
 	}
-	return FVector::ZeroVector;
+	return Body.External ? Body.External->GetUnrealWorldAngularVelocityInRadians() : FVector::ZeroVector;
 }
 
-void UAsyncTickFunctions::ATP_SetLinearVelocity(UPrimitiveComponent* Component, FVector Velocity, bool bAddToCurrent,
-	FName BoneName)
+void UAsyncTickFunctions::ATP_SetLinearVelocity(UPrimitiveComponent* Component, FVector Velocity, bool bAddToCurrent, FName BoneName)
 {
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	if (Velocity.ContainsNaN())
 	{
-		if(bAddToCurrent)
-		{
-			RigidHandle->SetV(RigidHandle->V() + Velocity);
-		} else
-		{
-			RigidHandle->SetV(Velocity);
-		}
+		return;
+	}
+	const FBodyAccess Body(Component, BoneName);
+	if (auto* Handle = Body.Internal)
+	{
+		Handle->SetV(bAddToCurrent ? Handle->V() + Velocity : Velocity);
+	}
+	else if (Body.External)
+	{
+		Body.External->SetLinearVelocity(Velocity, bAddToCurrent);
 	}
 }
 
-void UAsyncTickFunctions::ATP_SetAngularVelocityInRadians(UPrimitiveComponent* Component, FVector AngVelocity,
-	bool bAddToCurrent, FName BoneName)
+void UAsyncTickFunctions::ATP_SetAngularVelocityInRadians(UPrimitiveComponent* Component, FVector AngVelocity, bool bAddToCurrent, FName BoneName)
 {
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	if (AngVelocity.ContainsNaN())
 	{
-		if(bAddToCurrent)
-		{
-			RigidHandle->SetW(RigidHandle->W() + AngVelocity);
-		} else
-		{
-			RigidHandle->SetW(AngVelocity);
-		}
+		return;
+	}
+	const FBodyAccess Body(Component, BoneName);
+	if (auto* Handle = Body.Internal)
+	{
+		Handle->SetW(bAddToCurrent ? Handle->W() + AngVelocity : AngVelocity);
+	}
+	else if (Body.External)
+	{
+		Body.External->SetAngularVelocityInRadians(AngVelocity, bAddToCurrent);
 	}
 }
 
-void UAsyncTickFunctions::ATP_SetAngularVelocityInDegrees(UPrimitiveComponent* Component, FVector AngVelocity,
-	bool bAddToCurrent, FName BoneName)
+void UAsyncTickFunctions::ATP_SetAngularVelocityInDegrees(UPrimitiveComponent* Component, FVector AngVelocity, bool bAddToCurrent, FName BoneName)
 {
 	ATP_SetAngularVelocityInRadians(Component, FMath::DegreesToRadians(AngVelocity), bAddToCurrent, BoneName);
 }
 
 void UAsyncTickFunctions::ATP_SetWorldLocation(USceneComponent* Component, FVector Location)
 {
-	if(!Component)
-		return;
-
-	if(UPrimitiveComponent* PrimitiveComponent = Cast<UPrimitiveComponent>(Component))
+	if (!IsInGameThread() || !IsValid(Component) || Location.ContainsNaN())
 	{
-		if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(PrimitiveComponent))
+		return;
+	}
+	if (auto* Primitive = Cast<UPrimitiveComponent>(Component); AsyncTickPhysics::ActiveSolver && Primitive)
+	{
+		if (auto* Handle = FBodyAccess(Primitive).Internal; Handle && Handle->CanTreatAsKinematic())
 		{
-			const Chaos::FVec3 P = Location - RigidHandle->R().RotateVector(RigidHandle->CenterOfMass());
-			RigidHandle->SetX(P);
-			return;
+			// X/R are in actor space. The center-of-mass offset only affects velocity and torque.
+			Handle->SetX(Location);
 		}
-
-		PrimitiveComponent->SetWorldLocation(Location);
 	}
 	else
 	{
-		Component->SetWorldLocation(Location);
+		Component->SetWorldLocation(Location, false, nullptr, ETeleportType::TeleportPhysics);
 	}
 }
 
 void UAsyncTickFunctions::ATP_SetWorldRotation(UPrimitiveComponent* Component, FRotator Rotation)
 {
-	if(!Component)
+	if (!IsInGameThread() || !IsValid(Component) || Rotation.ContainsNaN())
 	{
 		return;
 	}
-
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component))
+	if (!AsyncTickPhysics::ActiveSolver)
 	{
-		const Chaos::FRotation3 Q = Rotation.Quaternion() * RigidHandle->RotationOfMass().Inverse();
-		RigidHandle->SetR(Q);
-		return;
+		Component->SetWorldRotation(Rotation, false, nullptr, ETeleportType::TeleportPhysics);
 	}
-
-	Component->SetWorldRotation(Rotation);
+	else if (auto* Handle = FBodyAccess(Component).Internal; Handle && Handle->CanTreatAsKinematic())
+	{
+		Handle->SetR(Rotation.Quaternion());
+	}
 }
 
-void UAsyncTickFunctions::ATP_SetWorldLocationAndRotation(UPrimitiveComponent* Component, FVector Location,
-	FRotator Rotation)
+void UAsyncTickFunctions::ATP_SetWorldLocationAndRotation(UPrimitiveComponent* Component, FVector Location, FRotator Rotation)
 {
-	if(!Component)
+	if (!IsInGameThread() || !IsValid(Component) || Location.ContainsNaN() || Rotation.ContainsNaN())
 	{
 		return;
 	}
-
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component))
+	if (!AsyncTickPhysics::ActiveSolver)
 	{
-		const Chaos::FRotation3 Q = Rotation.Quaternion() * RigidHandle->RotationOfMass().Inverse();
-		const Chaos::FVec3 P = Location - Q.RotateVector(RigidHandle->CenterOfMass());
-		RigidHandle->SetR(Q);
-		RigidHandle->SetX(P);
-		return;
+		Component->SetWorldLocationAndRotation(Location, Rotation, false, nullptr, ETeleportType::TeleportPhysics);
 	}
-
-	Component->SetWorldLocationAndRotation(Location, Rotation);
+	else if (auto* Handle = FBodyAccess(Component).Internal; Handle && Handle->CanTreatAsKinematic())
+	{
+		Handle->SetR(Rotation.Quaternion());
+		Handle->SetX(Location);
+	}
 }
 
 FVector UAsyncTickFunctions::ATP_GetLinearVelocityAtPoint(UPrimitiveComponent* Component, FVector Point, FName BoneName)
 {
-	if(Chaos::FRigidBodyHandle_Internal* RigidHandle = GetInternalHandle(Component, BoneName))
+	if (Point.ContainsNaN())
 	{
-		const bool bIsRigid = RigidHandle->CanTreatAsRigid();
-		const bool bIsKinematic = RigidHandle->CanTreatAsKinematic();
-
-		if(bIsRigid || bIsKinematic)
-		{
-			const Chaos::FVec3 COM = bIsRigid ? Chaos::FParticleUtilitiesGT::GetCoMWorldPosition(RigidHandle) : static_cast<Chaos::FVec3>(Chaos::FParticleUtilitiesGT::GetActorWorldTransform(RigidHandle).GetTranslation());
-			const Chaos::FVec3 Diff = Point - COM;
-			return RigidHandle->V() - Chaos::FVec3::CrossProduct(Diff, RigidHandle->W());
-		}
+		return FVector::ZeroVector;
 	}
-	return FVector::ZeroVector;
+	const FBodyAccess Body(Component, BoneName);
+	if (auto* Handle = Body.Internal)
+	{
+		const FVector Offset = Point - Chaos::FParticleUtilitiesXR::GetCoMWorldPosition(Handle);
+		return Handle->V() + FVector::CrossProduct(Handle->W(), Offset);
+	}
+	return Body.External ? Body.External->GetUnrealWorldVelocityAtPoint(Point) : FVector::ZeroVector;
 }
 
-Chaos::FRigidBodyHandle_Internal* UAsyncTickFunctions::GetInternalHandle(UPrimitiveComponent* Component, FName BoneName)
-{
-	if(IsValid(Component))
-	{
-		if(const FBodyInstance* BodyInstance = Component->GetBodyInstance(BoneName))
-		{
-			if(const auto Handle = BodyInstance->ActorHandle)
-			{
-				if(Chaos::FRigidBodyHandle_Internal* RigidHandle = Handle->GetPhysicsThreadAPI())
-				{
-					return RigidHandle;
-				}
-			}
-		}
-	}
-	return nullptr;
-}

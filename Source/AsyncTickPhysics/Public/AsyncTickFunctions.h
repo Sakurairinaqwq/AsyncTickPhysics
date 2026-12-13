@@ -1,59 +1,80 @@
-// Fill out your copyright notice in the Description page of Project Settings.
-
 #pragma once
 
 #include "CoreMinimal.h"
 #include "Kismet/BlueprintFunctionLibrary.h"
-#include "PhysicsProxy/SingleParticlePhysicsProxy.h"
 #include "AsyncTickFunctions.generated.h"
 
+class UPrimitiveComponent;
+class USceneComponent;
+
 /**
- * 
+ * Operates on the current solver step inside AsyncTick and on game-thread bodies otherwise.
+ * All positions, vectors and transforms use world space. Angular velocity is in radians/s.
  */
 UCLASS()
 class ASYNCTICKPHYSICS_API UAsyncTickFunctions : public UBlueprintFunctionLibrary
 {
 	GENERATED_BODY()
+
 public:
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_AddForce(UPrimitiveComponent* Component, FVector Force, bool bAccelChange, FName BoneName = NAME_None);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_AddForceAtPosition(UPrimitiveComponent* Component, FVector Position, FVector Force, FName BoneName = NAME_None);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_AddTorque(UPrimitiveComponent* Component, FVector Torque, bool bAccelChange, FName BoneName = NAME_None);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_AddImpulse(UPrimitiveComponent* Component, FVector Impulse, bool bVelChange, FName BoneName = NAME_None);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_AddImpulseAtPosition(UPrimitiveComponent* Component, FVector Position, FVector Impulse, FName BoneName = NAME_None);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-    	static void ATP_AddAngularImpulseInRadians(UPrimitiveComponent* Component, FVector Torque, bool bVelChange, FName BoneName = NAME_None);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_AddAngularImpulseInDegrees(UPrimitiveComponent* Component, FVector Torque, bool bVelChange, FName BoneName = NAME_None);
+	/** Set once from the game thread to apply a constant world-space force every physics step.
+	 * Replaces the previous value for this body. Pass zero to stop. Reapply after physics state recreation.
+	 * Returns false when the operation could not be queued, including calls from AsyncTick. */
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics", meta=(UnsafeDuringActorConstruction="true"))
+	static bool ATP_SetContinuousForce(UPrimitiveComponent* Component, FVector Force, bool bAccelChange = false,
+	                                   FName BoneName = NAME_None);
 
 	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static FTransform ATP_GetTransform(UPrimitiveComponent* Component);
+	static void ATP_AddForce(UPrimitiveComponent* Component, FVector Force, bool bAccelChange,
+	                         FName BoneName = NAME_None);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_AddForceAtPosition(UPrimitiveComponent* Component, FVector Position, FVector Force,
+	                                   FName BoneName = NAME_None);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_AddTorque(UPrimitiveComponent* Component, FVector Torque, bool bAccelChange,
+	                          FName BoneName = NAME_None);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_AddImpulse(UPrimitiveComponent* Component, FVector Impulse, bool bVelChange,
+	                           FName BoneName = NAME_None);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_AddImpulseAtPosition(UPrimitiveComponent* Component, FVector Position, FVector Impulse,
+	                                     FName BoneName = NAME_None);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_AddAngularImpulseInRadians(UPrimitiveComponent* Component, FVector Torque, bool bVelChange,
+	                                           FName BoneName = NAME_None);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_AddAngularImpulseInDegrees(UPrimitiveComponent* Component, FVector Torque, bool bVelChange,
+	                                           FName BoneName = NAME_None);
 
 	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static FVector ATP_GetLinearVelocity(UPrimitiveComponent* Component, FName BoneName = NAME_None);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static FVector ATP_GetAngularVelocity(UPrimitiveComponent* Component, FName BoneName = NAME_None);
+	static FTransform ATP_GetTransform(UPrimitiveComponent* Component);
 
 	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_SetLinearVelocity(UPrimitiveComponent* Component, FVector Velocity, bool bAddToCurrent, FName BoneName = NAME_None);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_SetAngularVelocityInRadians(UPrimitiveComponent* Component, FVector AngVelocity, bool bAddToCurrent, FName BoneName = NAME_None);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_SetAngularVelocityInDegrees(UPrimitiveComponent* Component, FVector AngVelocity, bool bAddToCurrent, FName BoneName = NAME_None);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_SetWorldLocation(USceneComponent* Component, FVector Location);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_SetWorldRotation(UPrimitiveComponent* Component, FRotator Rotation);
-	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static void ATP_SetWorldLocationAndRotation(UPrimitiveComponent* Component, FVector Location, FRotator Rotation);
+	static FVector ATP_GetLinearVelocity(UPrimitiveComponent* Component, FName BoneName = NAME_None);
 
 	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
-		static FVector ATP_GetLinearVelocityAtPoint(UPrimitiveComponent* Component, FVector Point, FName BoneName = NAME_None);
+	static FVector ATP_GetCoMPosition(UPrimitiveComponent* Component);
 
-private:
-	static Chaos::FRigidBodyHandle_Internal* GetInternalHandle(UPrimitiveComponent* Component, FName BoneName = NAME_None);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static FVector ATP_GetAngularVelocity(UPrimitiveComponent* Component, FName BoneName = NAME_None);
+
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_SetLinearVelocity(UPrimitiveComponent* Component, FVector Velocity, bool bAddToCurrent,
+	                                  FName BoneName = NAME_None);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_SetAngularVelocityInRadians(UPrimitiveComponent* Component, FVector AngVelocity, bool bAddToCurrent,
+	                                            FName BoneName = NAME_None);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_SetAngularVelocityInDegrees(UPrimitiveComponent* Component, FVector AngVelocity, bool bAddToCurrent,
+	                                            FName BoneName = NAME_None);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_SetWorldLocation(USceneComponent* Component, FVector Location);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_SetWorldRotation(UPrimitiveComponent* Component, FRotator Rotation);
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static void ATP_SetWorldLocationAndRotation(UPrimitiveComponent* Component, FVector Location, FRotator Rotation);
+
+	UFUNCTION(BlueprintCallable, Category = "ATP - AsyncTickPhysics")
+	static FVector ATP_GetLinearVelocityAtPoint(UPrimitiveComponent* Component, FVector Point,
+	                                            FName BoneName = NAME_None);
 };
